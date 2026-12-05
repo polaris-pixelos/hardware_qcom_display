@@ -45,6 +45,9 @@ cc_library_shared {
     name: "libgralloccore",
     defaults: ["display_defaults"],
     vendor: true,
+    include_dirs: [
+        "system/memory/libion/kernel-headers",
+    ],
     srcs: [
         "gr_allocator.cpp",
         "gr_buf_mgr.cpp",
@@ -54,6 +57,7 @@ cc_library_shared {
         "libqdMetaData",
         "libdl",
         "libgrallocutils",
+        "libion",
         "android.hardware.graphics.mapper@2.0",
         "android.hardware.graphics.mapper@2.1",
     ],
