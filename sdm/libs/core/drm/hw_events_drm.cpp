@@ -385,11 +385,13 @@ DisplayError HWEventsDRM::RegisterVSync() {
   drmVBlank vblank {};
   uint32_t high_crtc = token_.crtc_index << DRM_VBLANK_HIGH_CRTC_SHIFT;
 
-  // Re-registering (typically from HandleVSync after a screen off/on cycle) can
-  // hit drm_vblank_get()'s "refcount already held but vblank->enabled == false"
-  // path and return -EINVAL. msm_enable_vblank() only queues a kthread work item
-  // to re-enable the IRQ, so the condition clears within a few ms. Retry briefly
-  // rather than giving up for the rest of the boot.
+  // drm_vblank_get() returns -EINVAL while the CRTC is in modeset:
+  // drm_crtc_vblank_off() sets vblank->inmodeset and holds a refcount to block
+  // vblank_get until drm_crtc_vblank_on() runs. SDE calls vblank_off from
+  // sde_crtc_atomic_disable and vblank_on from sde_crtc_atomic_enable, so a
+  // registration attempted in that window fails. It clears once the CRTC is
+  // re-enabled, so retry briefly here and let the event thread keep retrying
+  // instead of giving up for the rest of the boot.
   const int kMaxAttempts = 5;
   for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
     // drmWaitVBlank() clears DRM_VBLANK_RELATIVE from request.type on every
