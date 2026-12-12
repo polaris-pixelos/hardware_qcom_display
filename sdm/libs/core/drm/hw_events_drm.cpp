@@ -54,6 +54,10 @@
 
 namespace sdm {
 
+// Retry cadence for a failed vsync registration. Only used while vsync is
+// enabled but unregistered, so the normal path still polls indefinitely.
+static const int kVSyncRetryPollMs = 100;
+
 using drm_utils::DRMMaster;
 HWEventsDRM* HWEventsDRM::hw_events_drm_ = nullptr;
 
@@ -200,12 +204,11 @@ DisplayError HWEventsDRM::Init(int display_id, DisplayType display_type,
     return kErrorResources;
   }
 
-  // The first registration can legitimately fail: msm_enable_vblank() only
-  // queues a kthread work item, so DRM core still sees vblank->enabled == false
-  // and drm_vblank_get() returns -EINVAL. Do not latch that failure as success,
-  // otherwise SetEventState() never retries (it checks !vsync_registered_) and
-  // HandleVSync() never runs to clear the flag, leaving SurfaceFlinger without
-  // hardware vsync for the whole boot.
+  // Registration can fail transiently (see RegisterVSync). Never record a
+  // failure as success: SetEventState() only retries when !vsync_registered_,
+  // and HandleVSync() is the only place that clears the flag but it needs a
+  // vblank event to run. Latching a failure therefore leaves SurfaceFlinger
+  // without hardware vsync until reboot.
   {
     std::lock_guard<std::mutex> lock(vsync_mutex_);
     vsync_registered_ = (RegisterVSync() == kErrorNone);
@@ -315,8 +318,25 @@ void *HWEventsDRM::DisplayEventHandler() {
   setpriority(PRIO_PROCESS, 0, kThreadPriorityUrgent);
 
   while (!exit_threads_) {
-    int error = Sys::poll_(poll_fds_.data(), UINT32(poll_fds_.size()), -1);
-    if (error <= 0) {
+    // Poll with a timeout while vsync is wanted but not registered, so a failed
+    // registration can self-heal. HandleVSync() is the only other retry point
+    // and it never runs without a vblank event, which is exactly what is missing.
+    int timeout = -1;
+    {
+      std::lock_guard<std::mutex> lock(vsync_mutex_);
+      if (vsync_enabled_ && !vsync_registered_) {
+        timeout = kVSyncRetryPollMs;
+      }
+    }
+    int error = Sys::poll_(poll_fds_.data(), UINT32(poll_fds_.size()), timeout);
+    if (error == 0) {
+      std::lock_guard<std::mutex> lock(vsync_mutex_);
+      if (vsync_enabled_ && !vsync_registered_) {
+        vsync_registered_ = (RegisterVSync() == kErrorNone);
+      }
+      continue;
+    }
+    if (error < 0) {
       DLOGW("poll failed. error = %s", strerror(errno));
       continue;
     }
@@ -365,10 +385,11 @@ DisplayError HWEventsDRM::RegisterVSync() {
   drmVBlank vblank {};
   uint32_t high_crtc = token_.crtc_index << DRM_VBLANK_HIGH_CRTC_SHIFT;
 
-  // msm_enable_vblank() hands the actual enable to a kthread worker and returns
-  // immediately, so DRM core can still observe vblank->enabled == false and fail
-  // drm_vblank_get() with -EINVAL. That is transient: the worker enables the IRQ
-  // within a few ms. Retry briefly instead of giving up for the rest of the boot.
+  // Re-registering (typically from HandleVSync after a screen off/on cycle) can
+  // hit drm_vblank_get()'s "refcount already held but vblank->enabled == false"
+  // path and return -EINVAL. msm_enable_vblank() only queues a kthread work item
+  // to re-enable the IRQ, so the condition clears within a few ms. Retry briefly
+  // rather than giving up for the rest of the boot.
   const int kMaxAttempts = 5;
   for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
     // drmWaitVBlank() clears DRM_VBLANK_RELATIVE from request.type on every
